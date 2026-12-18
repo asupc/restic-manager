@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using ResticManager.Application.Services.Abstractions;
@@ -8,6 +9,8 @@ namespace ResticManager.Application.Services.Implements;
 
 public class BackupTaskService : IBackupTaskService
 {
+    private static readonly ConcurrentDictionary<int, SemaphoreSlim> TaskClaimLocks = new();
+
     private readonly ResticManagerDbContext _context;
     private readonly IResticService _resticService;
     private readonly IBackupRecordService _recordService;
@@ -89,36 +92,43 @@ public class BackupTaskService : IBackupTaskService
     {
         _logger.LogInformation("开始执行备份任务，ID：{TaskId}", taskId);
 
-        var task = await _context.BackupTasks
-            .AsNoTracking()
-            .Include(t => t.Repository)
-            .Include(t => t.Rule)
-            .FirstOrDefaultAsync(t => t.Id == taskId);
-
-        if (task == null)
+        BackupTask task;
+        var claimLock = TaskClaimLocks.GetOrAdd(taskId, _ => new SemaphoreSlim(1, 1));
+        await claimLock.WaitAsync();
+        try
         {
-            _logger.LogWarning("备份任务 {TaskId} 未找到", taskId);
-            throw new Exception("任务未找到");
+            task = await _context.BackupTasks
+                .Include(t => t.Repository)
+                .Include(t => t.Rule)
+                .FirstOrDefaultAsync(t => t.Id == taskId);
+
+            if (task == null)
+            {
+                _logger.LogWarning("备份任务 {TaskId} 未找到", taskId);
+                throw new Exception("任务未找到");
+            }
+
+            if (task.Repository == null || !task.Repository.IsInitialized)
+            {
+                _logger.LogWarning("备份任务 {TaskId} 关联的仓库未初始化", taskId);
+                throw new Exception("关联的仓库未初始化");
+            }
+
+            if (task.LastRunStatus == "Running")
+            {
+                _logger.LogWarning("备份任务 {TaskId} 正在运行中，拒绝重复启动", taskId);
+                throw new Exception("任务正在运行中，无法再次启动");
+            }
+
+            // 在每任务互斥锁内先持久化 Running 状态再释放锁，消除防重入 TOCTOU 竞态，
+            // 同时避免使用 EF Core 9/10 存在破坏性 ABI 变更的 ExecuteUpdateAsync。
+            task.LastRunStatus = "Running";
+            task.LastRunAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
         }
-
-        if (task.Repository == null || !task.Repository.IsInitialized)
+        finally
         {
-            _logger.LogWarning("备份任务 {TaskId} 关联的仓库未初始化", taskId);
-            throw new Exception("关联的仓库未初始化");
-        }
-
-        // 原子条件更新：消除防重入 TOCTOU 竞态
-        var startedAt = DateTime.UtcNow;
-        var affected = await _context.BackupTasks
-            .Where(t => t.Id == taskId && t.LastRunStatus != "Running")
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(t => t.LastRunStatus, "Running")
-                .SetProperty(t => t.LastRunAt, (DateTime?)startedAt));
-
-        if (affected != 1)
-        {
-            _logger.LogWarning("备份任务 {TaskId} 正在运行中，拒绝重复启动", taskId);
-            throw new Exception("任务正在运行中，无法再次启动");
+            claimLock.Release();
         }
 
         _logger.LogInformation("开始执行备份：{TaskName}，源路径 {SourcePath}", task.Name, task.SourcePath);
@@ -185,12 +195,9 @@ public class BackupTaskService : IBackupTaskService
 
             // 更新任务状态。先落库再去做可能耗时的快照缓存同步，
             // 避免同步期间任务一直停留在 Running，被防重入守卫拒绝补跑。
-            var finishedAt = DateTime.UtcNow;
-            await _context.BackupTasks
-                .Where(t => t.Id == taskId)
-                .ExecuteUpdateAsync(s => s
-                    .SetProperty(t => t.LastRunStatus, "Succeeded")
-                    .SetProperty(t => t.LastRunAt, (DateTime?)finishedAt));
+            task.LastRunStatus = "Succeeded";
+            task.LastRunAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
 
             // 定向拉取本次快照的元数据写入本地 DB，并带上 record.Id 关联，
             // 让"快照列表"页面下次直接读本地，避开网盘远端。
@@ -226,30 +233,33 @@ public class BackupTaskService : IBackupTaskService
 
             var failedAt = DateTime.UtcNow;
 
+            // 若 record 尚未成功插入，分离该条目防止后续 SaveChangesAsync 重复尝试插入失败
+            if (record != null && record.Id == 0)
+            {
+                _context.Entry(record).State = EntityState.Detached;
+            }
+
             if (record != null && record.Id > 0)
             {
                 try
                 {
-                    await _context.BackupRecords
-                        .Where(r => r.Id == record.Id)
-                        .ExecuteUpdateAsync(s => s
-                            .SetProperty(r => r.EndTime, (DateTime?)failedAt)
-                            .SetProperty(r => r.Status, "Failed")
-                            .SetProperty(r => r.Error, ex.Message));
+                    record.EndTime = failedAt;
+                    record.Status = "Failed";
+                    record.Error = ex.Message;
+                    await _context.SaveChangesAsync();
                 }
                 catch (Exception recordEx)
                 {
                     _logger.LogError(recordEx, "更新备份记录 {RecordId} 失败状态时出错", record.Id);
+                    _context.Entry(record).State = EntityState.Detached;
                 }
             }
 
             try
             {
-                await _context.BackupTasks
-                    .Where(t => t.Id == taskId)
-                    .ExecuteUpdateAsync(s => s
-                        .SetProperty(t => t.LastRunStatus, "Failed")
-                        .SetProperty(t => t.LastRunAt, (DateTime?)failedAt));
+                task.LastRunStatus = "Failed";
+                task.LastRunAt = failedAt;
+                await _context.SaveChangesAsync();
             }
             catch (Exception taskEx)
             {
@@ -289,25 +299,18 @@ public class BackupTaskService : IBackupTaskService
 
         try
         {
-            _logger.LogInformation("开始按保留策略清理快照：daily={Daily}，weekly={Weekly}，monthly={Monthly}，yearly={Yearly}",
-                keepDaily?.ToString() ?? "off",
-                keepWeekly?.ToString() ?? "off",
-                keepMonthly?.ToString() ?? "off",
-                keepYearly?.ToString() ?? "off");
-
             await _resticService.PruneSnapshotsAsync(
                 task.Repository,
                 keepDaily,
                 keepWeekly,
                 keepMonthly,
                 keepYearly);
-
+            _logger.LogInformation("任务 {TaskName} 保留策略已应用", task.Name);
             return true;
         }
         catch (Exception ex)
         {
-            // 清理失败不影响备份成功状态
-            _logger.LogWarning(ex, "保留策略清理失败（备份仍然成功）");
+            _logger.LogWarning(ex, "任务 {TaskName} 保留策略执行失败（备份仍然成功）", task.Name);
             return false;
         }
     }
