@@ -36,3 +36,4 @@ obj
 /ResticManager.Web/data
 /docker/data
 ResticManager.Web/wwwroot/
+/.runtime-data/
