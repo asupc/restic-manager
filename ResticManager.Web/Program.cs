@@ -35,14 +35,17 @@ builder.Services.AddDbContext<ResticManagerDbContext>(options =>
 {
     switch (databaseProvider.ToLower())
     {
+        //case "mysql":
+        //    var mysqlConnectionString = builder.Configuration.GetConnectionString("MySqlConnection");
+        //    var serverVersion = ServerVersion.AutoDetect(mysqlConnectionString);
+        //    options.UseMySql(mysqlConnectionString, serverVersion);
+        //    break;
+        //case "postgresql":
+        //    options.UseNpgsql(builder.Configuration.GetConnectionString("PostgreSqlConnection"));
+        //    break;
         case "mysql":
-            var mysqlConnectionString = builder.Configuration.GetConnectionString("MySqlConnection");
-            var serverVersion = ServerVersion.AutoDetect(mysqlConnectionString);
-            options.UseMySql(mysqlConnectionString, serverVersion);
-            break;
         case "postgresql":
-            options.UseNpgsql(builder.Configuration.GetConnectionString("PostgreSqlConnection"));
-            break;
+            throw new NotSupportedException($"当前构建未启用数据库提供程序 '{databaseProvider}'，请在 ResticManager.Web.csproj 中引用对应数据库项目并取消 Program.cs 中相关注释。");
         default:
             options.UseSqlite(string.IsNullOrEmpty(connectionString) ? "Data Source=./data/restic-manager.db" : connectionString);
             break;
