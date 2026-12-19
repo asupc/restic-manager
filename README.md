@@ -164,6 +164,22 @@ docker run -d -p 5051:80 \
   asupc/restic-manager
 ```
 
+#### 3. 一键更新飞牛 NAS 上已有的容器（Windows）
+
+```powershell
+.\scripts\deploy-nas.ps1 -Check  # 只读预检，不上传、不停容器
+.\scripts\deploy-nas.ps1         # 本地构建并发布
+.\scripts\deploy-nas.ps1 -Load 'D:\releases\restic-manager_上一版.tar'  # 用已保存的镜像包，不重新构建
+```
+
+默认连接 SSH 别名 `fnos`，更新 NAS 上正在运行的 `restic-manager`（宿主机端口 `5051`）。可用 `-Nas` 或 `FNOS_SSH` 指定 SSH 目标。构建需要 PowerShell 5.1+、.NET SDK（可构建 `net10.0`）、Node.js/npm 和本地 Linux Docker；NAS 需要 SSH 密钥登录、Docker 权限及带 `sqlite3` 模块的 Python 3。构建使用当前工作区（包括未提交的改动）；NAS 不需要拉取构建镜像。
+
+此脚本针对当前 **非 Compose 管理**的容器。它沿用正在运行的容器的挂载、端口、网络、环境覆盖、运行用户和重启策略；不会用仓库或 NAS 目录里的 Compose 文件覆盖配置。升级时会短暂停机。请避开备份任务和人工恢复操作的运行时段。
+
+- 构建的镜像包保存在本机 `.runtime-data/nas/`，NAS 归档和升级前的 SQLite、`appsettings.json` 快照位于 `/vol2/1000/docker/restic-manager-releases/<发布编号>/`。旧容器停用并保留；脚本不会自动删除旧容器、镜像或归档，请按磁盘空间定期清理。
+- 健康检查要求首页正常返回，且 `/api/Auth/has-user` 能从数据库查到已有用户。切换失败时，如果数据库结构、EF 迁移记录及配置未变，脚本会尝试重启旧容器；否则旧容器保持停止，需先检查快照和新旧版本的数据兼容性。脚本不会自动覆盖数据库或丢弃已写入的数据。
+- `-Load` 只切换镜像，**不会回退数据库**。请只传入可信的 `docker save` 镜像包，且确认旧版能读取当前数据库；如果需要恢复快照，应先停容器并保留当前数据，再手动恢复。
+
 ### 本地开发
 
 #### 准备
